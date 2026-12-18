@@ -12,6 +12,8 @@
 #include <esp_task_wdt.h>
 
 #include "getTemps.h"
+#include "heater_control.h"
+#include "secrets.h"  // copy include/secrets.example.h to make it
 #include "webserver.h"
 
 #define WDT_TIMEOUT 30  // 30 second watchdog timeout
@@ -21,10 +23,6 @@ static TimerHandle_t storeTempsOneShotTimer;
 static TaskHandle_t ReadTempsTask;
 
 TaskHandle_t MaintainWifiTask;
-
-// overall system power - the heater will not un if false
-bool SYSTEM_ON = false;
-bool OCCUPIED_ON = false;  // if high heat occupied temp, if false, heat to
 
 float LOW_TEMP_EXISTING;
 float HIGH_TEMP_EXISTING;
@@ -84,266 +82,63 @@ class DebouncedButton {
   }
 };
 
-// time in ms the gas should be on before the heater turns on
-unsigned long fanDelayTime = 1000;  // in ms
-
 // gas on off times - balanced for continuous warm air with gentle cycling
 // Longer on-time reduces valve wear, shorter rest keeps air warm
 // These are now stored in preferences and adjustable via web UI
 unsigned long gasMaxRunTime = 300000;  // 5 minutes on (default)
 unsigned long gasRestTime = 90000;     // 1.5 minutes off (default)
-unsigned long gasRestStoppedTime;
-
-// Exhaust temperature management for safety and efficiency
-bool exhaustTempLimitTriggered = false;
 
 // Preferences object for storing cycle times
 Preferences storedCycleTimes;
 
-// Forward declaration
-void stopHeater();
+// Decides when the gas and fans run (lib/core/src/heater_control.cpp)
+static HeaterControl heater;
 
-unsigned long gasStartedTime;
-bool heaterStarted = false;
-void startHeater() {
-  // CRITICAL: Never start heater if sensors are invalid
-  if (!USER.SENSOR_TEMPS.SENSORS_VALID) {
-    Serial.println("*** CANNOT START HEATER - SENSORS INVALID ***");
-    stopHeater();
-    return;
-  }
-
-  // Start gas and exhaust fan
-  if (heaterStarted == false) {
-    heaterStarted = true;
-    USER.GAS_ON = true;
-    USER.EXHAUST_ON = true;
-    gasStartedTime = millis();
-    snprintf(USER.SYSTEM_STATUS, sizeof(USER.SYSTEM_STATUS),
-             "Starting heater - gas and exhaust on");
-  }
-
-  // When time has elapsed, start fan
-  if (heaterStarted && millis() > gasStartedTime + fanDelayTime) {
-    USER.FAN_ON = true;
-    USER.EXHAUST_ON = true;  // might as well for good luck
-    snprintf(USER.SYSTEM_STATUS, sizeof(USER.SYSTEM_STATUS),
-             "Heating - gas cycle %d/%d sec",
-             (int)((millis() - gasStartedTime) / 1000),
-             (int)(gasMaxRunTime / 1000));
-  }
-
-  // CRITICAL: If sensors become invalid, immediately shut down
-  if (!USER.SENSOR_TEMPS.SENSORS_VALID) {
-    Serial.println(
-        "*** SENSORS INVALID DURING OPERATION - EMERGENCY SHUTDOWN ***");
-    stopHeater();
-    return;
-  }
-
-  // Check exhaust temp - force shutdown if too hot
-    if (USER.GAS_ON == true &&
-      USER.SENSOR_TEMPS.LOWER_VENT_TEMP > EXHAUST_TEMP_MAX_SAFETY) {
-    Serial.print("*** EXHAUST TOO HOT: ");
-    Serial.print(USER.SENSOR_TEMPS.LOWER_VENT_TEMP);
-    Serial.println("F - FORCING COOLDOWN ***");
-    USER.GAS_ON = false;
-    // gasRestStoppedTime = millis();  // Don't set timer for thermal events -
-    // use temp-only resume
-    exhaustTempLimitTriggered = true;
-  }
-
-  // Only let gas stay on for max time
-  if (USER.FAN_ON == true && USER.GAS_ON == true &&
-      millis() > gasStartedTime + gasMaxRunTime) {
-    USER.GAS_ON = false;
-    gasRestStoppedTime = millis();
-    snprintf(USER.SYSTEM_STATUS, sizeof(USER.SYSTEM_STATUS),
-             "Normal cycle - resting for %d sec", (int)(gasRestTime / 1000));
-  }
-
-  // Restart gas once conditions are met
-  if (USER.FAN_ON == true && USER.GAS_ON == false) {
-    bool canResume = false;
-
-    // If thermal limit was triggered, must wait for temperature to drop
-    if (exhaustTempLimitTriggered) {
-      if (USER.SENSOR_TEMPS.LOWER_VENT_TEMP < EXHAUST_TEMP_RESUME) {
-        Serial.print("Exhaust cooled to ");
-        Serial.print(USER.SENSOR_TEMPS.LOWER_VENT_TEMP);
-        Serial.println("F - OK to resume");
-        exhaustTempLimitTriggered = false;
-        gasRestStoppedTime = millis() - gasRestTime;  // reset timer
-        canResume = true;
-      } else {
-        // Still too hot - keep waiting
-        snprintf(USER.SYSTEM_STATUS, sizeof(USER.SYSTEM_STATUS),
-                 "THERMAL WAIT: Exhaust %.1fF - need below %dF to resume",
-                 USER.SENSOR_TEMPS.LOWER_VENT_TEMP, EXHAUST_TEMP_RESUME);
-        if (millis() - gasRestStoppedTime > 10000) {  // Log every 10 seconds
-          static unsigned long lastTempLog = 0;
-          if (millis() - lastTempLog > 10000) {
-            Serial.print("Waiting for exhaust to cool... currently ");
-            Serial.print(USER.SENSOR_TEMPS.LOWER_VENT_TEMP);
-            Serial.print("F (need <");
-            Serial.print(EXHAUST_TEMP_RESUME);
-            Serial.println("F)");
-            lastTempLog = millis();
-          }
-        }
-        canResume = false;
-      }
-    } else {
-      // Normal cycle - just wait for time
-      unsigned long elapsed = millis() - gasRestStoppedTime;
-      unsigned long remaining =
-          (elapsed < gasRestTime) ? (gasRestTime - elapsed) / 1000 : 0;
-      snprintf(USER.SYSTEM_STATUS, sizeof(USER.SYSTEM_STATUS),
-               "Normal rest - %lu sec remaining", remaining);
-      canResume = (millis() > gasRestStoppedTime + gasRestTime);
-    }
-
-    if (canResume && USER.SENSOR_TEMPS.SENSORS_VALID) {
-      gasStartedTime = millis();
-      USER.GAS_ON = true;
-    } else if (canResume && !USER.SENSOR_TEMPS.SENSORS_VALID) {
-      Serial.println("*** CANNOT RESUME GAS - SENSORS INVALID ***");
-      stopHeater();
-    }
-  }
+static void WriteRelays() {
+  USER.GAS_ON = heater.gas();
+  USER.FAN_ON = heater.blower();
+  USER.EXHAUST_ON = heater.exhaust();
+  digitalWrite(EXHAUST_RELAY, USER.EXHAUST_ON ? HIGH : LOW);
+  digitalWrite(FAN_RELAY, USER.FAN_ON ? HIGH : LOW);
+  digitalWrite(GAS_RELAY, USER.GAS_ON ? HIGH : LOW);
 }
 
-// time in ms the fan will keep running after the gas is turned off
-unsigned long fanExtendTime = 30000;
-unsigned long exhauseFanExtendTime = 60000;
+// Runs on every loop. It must not wait for a reading to change: the gas time limit and the
+// lost-sensor check matter most when the readings have stopped.
+static void RunHeater() {
+  const Temps& t = USER.SENSOR_TEMPS;
+  HeaterInputs in;
+  in.mode = static_cast<Mode>(USER.SELECTED_MODE);
+  in.highSetF = USER.HIGH_TEMP_SET;
+  in.lowSetF = USER.LOW_TEMP_SET;
+  in.gasOnMs = gasMaxRunTime;
+  in.gasRestMs = gasRestTime;
+  in.roomF = t.IN_ROOM_TEMP;
+  in.boardF = t.ON_BOARD_TEMP;
+  in.ventF = t.LOWER_VENT_TEMP;
+  in.haveReadings = t.HAVE_READINGS;
+  in.boardOk = t.ON_BOARD_TEMP_OK;
+  in.roomOk = t.IN_ROOM_TEMP_OK;
+  in.ventOk = t.LOWER_VENT_TEMP_OK;
+  in.stuck = t.STUCK;
+  in.ventNotWarming = t.FAN_FAILURE_DETECTED;
+  // Read the timestamp before the clock, so the age can't come out negative.
+  const unsigned long lastGood = t.LAST_GOOD_TIME;
+  const unsigned long now = millis();
+  in.readingAgeMs = now - lastGood;
 
-// time the tgas stopped so we can reference it
-unsigned long gasStoppedTime;
-void stopHeater() {
-  // Stop Gas
-  // if (!USER.GAS_ON || !USER.FAN_ON)
-  if (heaterStarted == true) {
-    USER.GAS_ON = false;
-    heaterStarted = false;
-    gasStoppedTime = millis();
-    float targetTemp = OCCUPIED_ON ? USER.HIGH_TEMP_SET : USER.LOW_TEMP_SET;
-    snprintf(USER.SYSTEM_STATUS, sizeof(USER.SYSTEM_STATUS),
-             "Target reached (%.1fF) - cooling down", targetTemp);
+  const bool hadGas = heater.gas();
+  const Fault hadFault = heater.fault();
+  heater.step(now, in);
+  WriteRelays();
+
+  if (strcmp(USER.SYSTEM_STATUS, heater.status()) != 0) {
+    strlcpy(USER.SYSTEM_STATUS, heater.status(), sizeof(USER.SYSTEM_STATUS));
   }
-
-  // run fan and exhaust for 1 minute
-  if (heaterStarted == false && millis() > gasStoppedTime + fanExtendTime) {
-    // if (millis() > gasStoppedTime + exhauseFanExtendTime) {
-    // Serial.println("Here 1");
-    if (USER.SENSOR_TEMPS.IN_ROOM_TEMP < 150.0 &&
-        USER.SENSOR_TEMPS.LOWER_VENT_TEMP < 200.0) {
-      USER.EXHAUST_ON = false;
-      Serial.println("Stopping Exhaust Fan");
-    } else {
-      Serial.println("Stopping... Waiting for exhaust to cool");
-    }
-    // Serial.println("Here 3");
-    USER.FAN_ON = false;
-    USER.GAS_ON = false;  // might as well for good luck
-    Serial.println("Stopping Fan");
-  } else {
-    Serial.println("Stopping... Waiting for fan to cool down");
-  }
-}
-
-void GasOff() {
-  digitalWrite(GAS_RELAY, LOW);
-  USER.GAS_ON = false;
-  if (!exhaustTempLimitTriggered) {
-    gasRestStoppedTime = millis();
-    // used to force gas to stop the normal rest period
-  }
-}
-
-bool EvaluateSafetyTemps() {
-  // Serial.println("EvaluateSafetyTemps");
-  bool isSafe = true;
-
-  // CRITICAL: If sensors are invalid, immediately fail-safe
-  if (!USER.SENSOR_TEMPS.SENSORS_VALID) {
-    Serial.println("*** SENSORS INVALID - SHUTTING DOWN HEATER ***");
-    GasOff();
-    return false;
-  }
-
-  // CRITICAL: If fan failure detected, immediately fail-safe
-  if (USER.SENSOR_TEMPS.FAN_FAILURE_DETECTED) {
-    Serial.println("*** FAN FAILURE - SHUTTING DOWN HEATER ***");
-    stopHeater();
-    return false;
-  }
-
-  // Check exhaust temp - must stay below set temp to protect inline duct fan
-  if (USER.SENSOR_TEMPS.LOWER_VENT_TEMP > EXHAUST_TEMP_MAX_SAFETY) {
-    Serial.print("*** EXHAUST TOO HOT: ");
-    Serial.print(USER.SENSOR_TEMPS.LOWER_VENT_TEMP);
-    Serial.println("F - SHUTTING DOWN ***");
-    exhaustTempLimitTriggered = true;
-    GasOff();
-    isSafe = false;
-  }
-
-  // Check room sensors don't exceed DS18B20 limits
-  if (USER.SENSOR_TEMPS.ON_BOARD_TEMP > room_temp_max_safety) {
-    Serial.println("*** ON BOARD TEMP TOO HOT - SHUTTING DOWN ***");
-    GasOff();
-    isSafe = false;
-  }
-
-  if (USER.SENSOR_TEMPS.IN_ROOM_TEMP > room_temp_max_safety) {
-    Serial.println("*** IN ROOM TEMP TOO HOT - SHUTTING DOWN ***");
-    GasOff();
-    isSafe = false;
-  }
-
-  return isSafe;
-}
-
-// heater logic
-float SEPARATION_TEMP = 1.0;
-
-void EvaluateCurrentTemps() {
-  Serial.println("Evaluate CurrentTems");
-  // evaluate system state - ie is the system on, off, or unoccupied
-  if (SYSTEM_ON && OCCUPIED_ON && EvaluateSafetyTemps()) {
-    // evaluate the temperature readings
-    if (USER.SENSOR_TEMPS.IN_ROOM_TEMP < USER.HIGH_TEMP_SET) {
-      startHeater();
-    } else if (USER.SENSOR_TEMPS.IN_ROOM_TEMP >
-               USER.HIGH_TEMP_SET + SEPARATION_TEMP) {
-      stopHeater();
-    } else {
-      // Within target range
-      snprintf(USER.SYSTEM_STATUS, sizeof(USER.SYSTEM_STATUS),
-               "Maintaining temp: %.1fF (target %.0fF)",
-               USER.SENSOR_TEMPS.IN_ROOM_TEMP, USER.HIGH_TEMP_SET);
-    }
-  } else if (SYSTEM_ON && !OCCUPIED_ON && EvaluateSafetyTemps()) {
-    // evaluate the temperature readings
-    if (USER.SENSOR_TEMPS.IN_ROOM_TEMP < USER.LOW_TEMP_SET) {
-      startHeater();
-    } else if (USER.SENSOR_TEMPS.IN_ROOM_TEMP >
-               USER.LOW_TEMP_SET + SEPARATION_TEMP) {
-      stopHeater();
-    } else {
-      // Within target range
-      snprintf(USER.SYSTEM_STATUS, sizeof(USER.SYSTEM_STATUS),
-               "Maintaining temp: %.1fF (target %.0fF)",
-               USER.SENSOR_TEMPS.IN_ROOM_TEMP, USER.LOW_TEMP_SET);
-    }
-  } else {
-    // System off or unsafe
-    if (!SYSTEM_ON) {
-      snprintf(USER.SYSTEM_STATUS, sizeof(USER.SYSTEM_STATUS), "System OFF");
-    } else if (!EvaluateSafetyTemps()) {
-      snprintf(USER.SYSTEM_STATUS, sizeof(USER.SYSTEM_STATUS),
-               "SAFETY SHUTDOWN - temp too high");
-    }
+  if (heater.gas() != hadGas || heater.fault() != hadFault) {
+    Serial.printf("[Heater] gas=%d blower=%d exhaust=%d room=%.1f vent=%.1f: %s\n",
+                  heater.gas(), heater.blower(), heater.exhaust(), in.roomF, in.ventF,
+                  heater.status());
   }
 }
 
@@ -612,6 +407,12 @@ DebouncedButton PressBtn;
 DebouncedButton UpEncoder;
 DebouncedButton DownEncoder;
 void setup() {
+  // Relays off before anything else: joining WiFi below can take a while
+  for (int pin : {GAS_RELAY, FAN_RELAY, EXHAUST_RELAY}) {
+    digitalWrite(pin, LOW);
+    pinMode(pin, OUTPUT);
+  }
+
   Serial.begin(115200);
 
   // Configure and enable watchdog timer
@@ -655,7 +456,6 @@ void setup() {
   USER.SENSOR_TEMPS.IN_ROOM_TEMP = 20.0;
   USER.SENSOR_TEMPS.LOWER_VENT_TEMP = 20.0;
   USER.SENSOR_TEMPS.ON_BOARD_TEMP = 20.0;
-  stopHeater();
   delay(500);
   if (isnan(USER.HIGH_TEMP_SET) || isnan(USER.LOW_TEMP_SET) ||
       isnan(USER.SELECTED_MODE)) {
@@ -690,8 +490,11 @@ void setup() {
 
   // Setup OTA updates
   ArduinoOTA.setHostname("Garage-Heater");
-  ArduinoOTA.setPassword("garage123");  // Change this password!
+  ArduinoOTA.setPassword(OTA_PASSWORD);
   ArduinoOTA.onStart([]() {
+    // The update blocks loop(), so nothing would be watching the gas. The fans stay on.
+    heater.cutGas(millis());
+    WriteRelays();
     String type;
     if (ArduinoOTA.getCommand() == U_FLASH) {
       type = "sketch";
@@ -716,6 +519,8 @@ void setup() {
     display.display();
   });
   ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+    // OTA transfer blocks loop(); keep the 30s task watchdog fed
+    esp_task_wdt_reset();
     Serial.printf("Progress: %u%%\r", (progress / (total / 100)));
   });
   ArduinoOTA.onError([](ota_error_t error) {
@@ -745,12 +550,6 @@ void setup() {
   IpAddressScreen();
   delay(5000);
 
-  //-----------------------------------------------------Outputs
-  //(GPO)-----------------------------------
-  pinMode(GAS_RELAY, OUTPUT);
-  pinMode(FAN_RELAY, OUTPUT);
-  pinMode(EXHAUST_RELAY, OUTPUT);
-
   //-----------------------------------------------------Inputs
   //(GPI)-----------------------------------
   pinMode(PRESS, INPUT_PULLDOWN);
@@ -774,6 +573,7 @@ void setup() {
   delay(500);
 
   SetupTempSensors();
+  USER.SENSOR_TEMPS.LAST_GOOD_TIME = millis();  // readings are due from here on
 
   //---------------------------------------------------------------Loops--------------------
   xTaskCreate(
@@ -886,52 +686,7 @@ void loop() {
 
   LimitVariableRange();
 
-  // logic for the different modes
-  if (USER.SELECTED_MODE == 1) {  // Unoccupied
-    SYSTEM_ON = true;
-    OCCUPIED_ON = false;
-  } else if (USER.SELECTED_MODE == 2) {  // Heater On
-    SYSTEM_ON = true;
-    OCCUPIED_ON = true;
-  } else if (USER.SELECTED_MODE == 3) {  // Full Off
-    SYSTEM_ON = false;
-    OCCUPIED_ON = false;
-    USER.EXHAUST_ON = false;
-    USER.FAN_ON = false;
-    USER.GAS_ON = false;
-    heaterStarted = false;
-    // stopHeater();
-  } else if (USER.SELECTED_MODE == 4) {  // Exhaust Only
-    SYSTEM_ON = false;
-    OCCUPIED_ON = false;
-    USER.EXHAUST_ON = true;
-    USER.FAN_ON = false;
-    USER.GAS_ON = false;
-  } else if (USER.SELECTED_MODE == 5) {  // Force Fan
-    SYSTEM_ON = false;
-    OCCUPIED_ON = false;
-    USER.EXHAUST_ON = true;
-    USER.FAN_ON = true;
-    USER.GAS_ON = false;
-  }
-
-  if (USER.EXHAUST_ON) {
-    digitalWrite(EXHAUST_RELAY, HIGH);
-  } else {
-    digitalWrite(EXHAUST_RELAY, LOW);
-  }
-
-  if (USER.FAN_ON) {
-    digitalWrite(FAN_RELAY, HIGH);
-  } else {
-    digitalWrite(FAN_RELAY, LOW);
-  }
-
-  if (USER.GAS_ON) {
-    digitalWrite(GAS_RELAY, HIGH);
-  } else {
-    digitalWrite(GAS_RELAY, LOW);
-  }
+  RunHeater();
 
   // Update screen if values change
   if (LOW_TEMP_EXISTING != USER.LOW_TEMP_SET ||
@@ -964,7 +719,6 @@ void loop() {
     drawScreen(USER.SENSOR_TEMPS.ON_BOARD_TEMP, USER.SENSOR_TEMPS.IN_ROOM_TEMP,
                USER.SENSOR_TEMPS.LOWER_VENT_TEMP, USER.HIGH_TEMP_SET,
                USER.LOW_TEMP_SET, USER.SELECTED_MODE, SELECTED_TEMP);
-    EvaluateCurrentTemps();
   }
 
   // Removed problematic task suspension/resume logic that was causing crashes

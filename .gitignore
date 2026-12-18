@@ -3,3 +3,7 @@
 .vscode
 .vscode/*
 
+# Passwords
+include/secrets.h
+# Firmware to go back to. It holds the password.
+backup/

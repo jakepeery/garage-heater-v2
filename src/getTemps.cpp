@@ -34,7 +34,10 @@ MAX6675 thermocouple(thermoSCK, thermoCS, thermoSO);
 // Thermocouple can handle much higher, but limit to 300°F for sanity check
 #define MIN_VALID_TEMP_THERMOCOUPLE -40.0
 #define MAX_VALID_TEMP_THERMOCOUPLE 300.0
-#define STUCK_VALUE_TIMEOUT 120000  // 2 minutes - reboot if temp unchanged
+// Reboot if no reading changes for this long. With the heater idle, all three have stayed
+// steady for 15 minutes, so a short limit causes false restarts. While the gas is on, the
+// fan check below catches a vent reading that doesn't move within 2 minutes.
+#define STUCK_VALUE_TIMEOUT 3600000  // 1 hour
 #define SENSOR_CONSECUTIVE_FAILURES \
   5  // Number of consecutive failures before declaring sensor invalid
 
@@ -317,10 +320,22 @@ void GetTemps(void* pvParameters) {
     }
 
     // Determine overall sensor validity
-    bool sensorsValid = (roomTempFailures < SENSOR_CONSECUTIVE_FAILURES) &&
-                        (exhaustBottomFailures < SENSOR_CONSECUTIVE_FAILURES) &&
-                        (exhaustTopFailures < SENSOR_CONSECUTIVE_FAILURES) &&
-                        !stuckSensors;
+    SENSOR_TEMPS->ON_BOARD_TEMP_OK =
+        roomTempFailures < SENSOR_CONSECUTIVE_FAILURES;
+    SENSOR_TEMPS->IN_ROOM_TEMP_OK =
+        exhaustBottomFailures < SENSOR_CONSECUTIVE_FAILURES;
+    SENSOR_TEMPS->LOWER_VENT_TEMP_OK =
+        exhaustTopFailures < SENSOR_CONSECUTIVE_FAILURES;
+    SENSOR_TEMPS->STUCK = stuckSensors;
+    if (roomTempValid && roomTemp2Valid && exhaustTempValid) {
+      SENSOR_TEMPS->LAST_GOOD_TIME = millis();
+      SENSOR_TEMPS->HAVE_READINGS = true;
+    }
+
+    bool sensorsValid = SENSOR_TEMPS->HAVE_READINGS &&
+                        SENSOR_TEMPS->ON_BOARD_TEMP_OK &&
+                        SENSOR_TEMPS->IN_ROOM_TEMP_OK &&
+                        SENSOR_TEMPS->LOWER_VENT_TEMP_OK && !stuckSensors;
 
     SENSOR_TEMPS->SENSORS_VALID = sensorsValid;
     SENSOR_TEMPS->LAST_CHANGE_TIME = lastChangeTime;

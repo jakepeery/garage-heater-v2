@@ -7,6 +7,7 @@
 #include "Update.h"
 #include "WiFi.h"
 #include "main.h"
+#include "secrets.h"
 
 #define ServerPort 80
 
@@ -102,96 +103,141 @@ void ScanWifi() {
   delay(5000);
 }
 
-bool SetupWifi() {
-  // Connect to Wi-Fi
-  AP_Mode = false;
+// ---------------------------------------------------------------------------
+// WiFi connection management
+//
+// States:
+//   STA_CONNECTED  - joined the home network
+//   STA_CONNECTING - trying to join the home network (setup AP is OFF)
+//   AP_SETUP       - broadcasting the "garage_heater" setup network
+//
+// Behaviour:
+//   * No stored SSID      -> AP_SETUP forever (nothing to retry).
+//   * Boot connect fails  -> AP_SETUP, then every AP_HOLD_MS the AP is shut
+//                            off and the home network is retried for
+//                            STA_ATTEMPT_MS. Repeats until it connects.
+//   * Connection drops    -> retry the home network for STA_ATTEMPT_MS
+//                            (re-kicking WiFi.begin every STA_KICK_MS), then
+//                            fall back to AP_SETUP and cycle as above.
+//   * A phone is connected to the setup AP -> the AP is never shut off.
+//   * Offline > REBOOT_AFTER_MS with stored creds and the heater idle ->
+//     reboot as a last resort (same as the manual power-cycle workaround).
+// ---------------------------------------------------------------------------
 
-  // Read in parameters
-  storedWifi.begin("Wifi", false);
-  ssid = storedWifi.getString("ssid", "none");
-  password = storedWifi.getString("password", "none");
-  storedWifi.end();
+#define WIFI_HOSTNAME "Garage-Heater"
+#define SETUP_AP_SSID "garage_heater"
 
-  if (ssid == "none" && password == "none") {
-    Serial.println("No SSID and password stored in Flash Memory");
-    return false;
+static const unsigned long STA_ATTEMPT_MS = 45000;    // try home wifi this long
+static const unsigned long STA_KICK_MS = 15000;       // re-issue begin() this often
+static const unsigned long AP_HOLD_MS = 120000;       // stay in setup AP this long
+static const unsigned long REBOOT_AFTER_MS = 1800000; // 30 min offline -> reboot
+
+enum WifiState { STA_CONNECTED, STA_CONNECTING, AP_SETUP };
+
+static volatile WifiState wifiState = AP_SETUP;
+static unsigned long wifiStateSince = 0;
+static unsigned long lastStaKick = 0;
+static unsigned long offlineSince = 0;  // 0 = online
+static volatile bool wifiCredsUpdated = false;
+static UserSettableData* wifiUser = nullptr;
+
+static const char* WifiStateName(WifiState s) {
+  switch (s) {
+    case STA_CONNECTED:
+      return "Client";
+    case STA_CONNECTING:
+      return "Connecting";
+    case AP_SETUP:
+      return "AP";
   }
-  Serial.print("Using SSID: :");
-  Serial.println(ssid);
-
-  WiFi.mode(WIFI_STA);
-
-  WiFi.begin(ssid.c_str(), password.c_str());
-  delay(1000);
-  WiFi.disconnect();
-  delay(1000);
-
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid.c_str(), password.c_str());
-
-  Serial.println("Attempting to connect to WiFi.. ");
-  Serial.print("SSID: ");
-  Serial.print(ssid);
-  Serial.print(" password: ");
-  Serial.println(password);
-
-  int status = WL_IDLE_STATUS;
-  Serial.println("\nConnecting");
-  Serial.println(get_wifi_status(status));
-
-  int count = 1;
-  while (WiFi.status() != WL_CONNECTED) {
-    Serial.print("Attempting to connect to WiFi.. ");
-    Serial.println(count);
-    count = count + 1;
-
-    delay(1000);
-    esp_task_wdt_reset();  // Reset watchdog during WiFi connection attempts
-    status = WiFi.status();
-    Serial.println(get_wifi_status(status));
-    if (count > 20) {  // Reduced from 50 to 20 seconds max wait
-      Serial.println("\nconnecting to wifi seems to be failing");
-      break;
-    }
-  }
-  WiFi.setHostname("Garage-Heater");
-  WiFi.hostname("Garage-Heater");
-
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("Connected to Wifi");
-    Serial.print("IP Address: ");
-    Serial.println(WiFi.localIP());
-    return true;
-  } else {
-    Serial.println("Connected to Wifi FAILED!!!!!");
-    return false;
-  }
+  return "Unknown";
 }
 
-void SetupWifiAsAP() {
-  const char* ssid = "garage_heater ";
-  IPAddress Server_ip(192, 168, 4, 1);  // IP address of this box
-  IPAddress gateway(192, 168, 4, 1);    // gateway of your network
-  IPAddress subnet(255, 255, 255, 0);   // subnet mask of your network
-  IPAddress dns(8, 8, 8, 8);            // dns address needed to help get to
-                                        // internet
+static bool HaveStoredCreds() { return ssid.length() > 0 && ssid != "none"; }
 
+static void LoadWifiCreds() {
+  storedWifi.begin("Wifi", true);
+  ssid = storedWifi.getString("ssid", "none");
+  password = storedWifi.getString("password", "");
+  storedWifi.end();
+  if (password == "none") password = "";
+}
+
+// Push IP / mode to the shared struct used by the OLED and web UI
+static void UpdateWifiDisplayInfo() {
+  if (!wifiUser) return;
+  String ip = (wifiState == AP_SETUP) ? WiFi.softAPIP().toString()
+                                      : WiFi.localIP().toString();
+  strlcpy(wifiUser->IPAddress, ip.c_str(), sizeof(wifiUser->IPAddress));
+  strlcpy(wifiUser->WifiMode, WifiStateName(wifiState),
+          sizeof(wifiUser->WifiMode));
+}
+
+static void SetWifiState(WifiState s) {
+  if (s != wifiState) {
+    Serial.printf("[WiFi] %s -> %s\n", WifiStateName(wifiState),
+                  WifiStateName(s));
+  }
+  wifiState = s;
+  wifiStateSince = millis();
+  AP_Mode = (s == AP_SETUP);
+  UpdateWifiDisplayInfo();
+}
+
+// Shut off the setup AP (if running) and start joining the home network
+static void StartStation() {
+  Serial.printf("[WiFi] Connecting to SSID '%s'\n", ssid.c_str());
+  WiFi.softAPdisconnect(true);
+  WiFi.setHostname(WIFI_HOSTNAME);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);  // modem power-save causes drops on many routers
+  WiFi.setAutoReconnect(true);
+  // With multiple APs (mesh / Omada) on one SSID, the default fast scan joins
+  // the FIRST AP it hears. Scan all channels and pick the strongest instead.
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   WiFi.disconnect();
-  delay(1000);
-  AP_Mode = true;
+  WiFi.begin(ssid.c_str(), password.c_str());
+  lastStaKick = millis();
+  SetWifiState(STA_CONNECTING);
+}
 
-  Serial.println("Starting WiFi in AP Mode.. ");
-  Serial.print("SSID: ");
-  Serial.println(ssid);
-
+// Stop trying the home network and broadcast the setup AP
+static void StartSetupAP() {
+  Serial.printf("[WiFi] Starting setup AP '%s'\n", SETUP_AP_SSID);
+  WiFi.disconnect();
   WiFi.mode(WIFI_AP);
-  WiFi.softAP(ssid, NULL);
-  delay(1000);
+  WiFi.softAP(SETUP_AP_SSID);  // open network, default IP 192.168.4.1
+  SetWifiState(AP_SETUP);
+}
 
-  WiFi.config(Server_ip, gateway, subnet);
-  Serial.println("WiFi in Local AP Mode\n");
-  Serial.print("IP Address: ");
-  Serial.println(WiFi.localIP());
+// Called from the web handler; the MaintainWifi task applies it
+void RequestWifiCredsReload() { wifiCredsUpdated = true; }
+
+String GetWifiStateName() { return WifiStateName(wifiState); }
+
+// Blocking connect used once at boot (main loop task is WDT-subscribed)
+static bool InitialConnect() {
+  LoadWifiCreds();
+  if (!HaveStoredCreds()) {
+    Serial.println("[WiFi] No SSID stored in flash");
+    return false;
+  }
+  StartStation();
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < STA_ATTEMPT_MS) {
+    delay(500);
+    esp_task_wdt_reset();
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    SetWifiState(STA_CONNECTED);
+    Serial.print("[WiFi] Connected, IP: ");
+    Serial.println(WiFi.localIP());
+    return true;
+  }
+  Serial.printf("[WiFi] Boot connect failed (%s)\n",
+                get_wifi_status(WiFi.status()).c_str());
+  return false;
 }
 
 // Replaces placeholder with LED state value
@@ -270,12 +316,13 @@ void SetupRoutes(UserSettableData* User) {
                 Serial.println(password);
 
                 SaveWifiInfo(ssid, password);
+                // MaintainWifi task applies the new creds (no reboot, and we
+                // must not block the async web server task here)
+                RequestWifiCredsReload();
+                delete response;
                 request->redirect("/");
-                vTaskDelay(5000);
-                Serial.println("\nRebooting!!!!!\n\n");
-                ESP.restart();  // restart to use the new wwifi paramaters
               } else {
-                root["failed"] = "must send in ?mode=int value between 1 and 3";
+                root["failed"] = "must send in ?ssid=...&password=...";
                 response->setCode(400);
                 response->setLength();
                 request->send(response);
@@ -606,7 +653,10 @@ void SetupRoutes(UserSettableData* User) {
               if (quality > 100) quality = 100;
               if (quality < 0) quality = 0;
               root["wifi_quality"] = quality;
-              root["wifi_ip"] = WiFi.localIP().toString();
+              root["wifi_ip"] = User->IPAddress;
+              root["wifi_mode"] = GetWifiStateName();
+              root["wifi_bssid"] = WiFi.BSSIDstr();  // which AP we're on
+              root["wifi_channel"] = WiFi.channel();
               root["wifi_mac"] = WiFi.macAddress();
 
               // Chip info
@@ -744,7 +794,7 @@ void SetupRoutes(UserSettableData* User) {
       "/update", HTTP_POST,
       [](AsyncWebServerRequest* request) {
         // Simple authentication check
-        if (!request->authenticate("admin", "garage123")) {
+        if (!request->authenticate("admin", OTA_PASSWORD)) {
           return request->requestAuthentication();
         }
         bool shouldReboot = !Update.hasError();
@@ -759,6 +809,8 @@ void SetupRoutes(UserSettableData* User) {
       },
       [](AsyncWebServerRequest* request, String filename, size_t index,
          uint8_t* data, size_t len, bool final) {
+        // Without this, data was written before the password was checked
+        if (!request->authenticate("admin", OTA_PASSWORD)) return;
         if (!index) {
           Serial.printf("Update Start: %s\n", filename.c_str());
           if (!Update.begin((ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000)) {
@@ -787,54 +839,104 @@ void SetupRoutes(UserSettableData* User) {
 // }
 
 void SetupWebServerWithWifi(UserSettableData* UserData) {
-  bool SetupWithWifi = SetupWifi();
-  Serial.print("SetupWithWifi: ");
-  Serial.println(SetupWithWifi);
-  AP_Mode = false;
-  if (SetupWithWifi == false) {
-    Serial.println("Attempting to start WiFi in AP Mode.. ");
-    AP_Mode = true;
-    SetupWifiAsAP();
-  }
-  delay(1000);
-  SetupRoutes(UserData);
+  wifiUser = UserData;
+  WiFi.persistent(false);  // we store creds ourselves; don't wear flash
 
-  String ipAddressReturn;
-  ipAddressReturn = WiFi.localIP().toString();
-  strcpy(UserData->IPAddress, ipAddressReturn.c_str());
-
-  String ipModeReturn;
-  ipModeReturn = WiFi.getMode();
-  if (ipModeReturn == "1") {
-    ipModeReturn = "Client";
+  if (InitialConnect()) {
+    offlineSince = 0;
   } else {
-    ipModeReturn = "AP";
+    offlineSince = millis();
+    StartSetupAP();
   }
-  strcpy(UserData->WifiMode, ipModeReturn.c_str());
 
+  SetupRoutes(UserData);
   server.begin();
 }
 
-// checks to make sure wifi is still connected and reconnects if failed
+// Background task: keeps the heater on the home network, falling back to the
+// setup AP and periodically retrying. See state description at top of file.
 void MaintainWifi(void* pvParameters) {
+  unsigned long lastStatusLog = 0;
+
   while (1) {
-    if (WiFi.status() == WL_CONNECTED || AP_Mode) {
-      Serial.println("\nConnected to Wifi Check");
-      if (AP_Mode) {
-        Serial.println("In Access Point Mode");
+    unsigned long now = millis();
+
+    // New credentials submitted from the web UI - try them right away
+    if (wifiCredsUpdated) {
+      wifiCredsUpdated = false;
+      vTaskDelay(pdMS_TO_TICKS(2000));  // let the HTTP response go out
+      LoadWifiCreds();
+      Serial.println("[WiFi] New credentials received");
+      if (HaveStoredCreds()) {
+        if (offlineSince == 0) offlineSince = millis();
+        StartStation();
       }
-      Serial.print("IP Address: ");
-      Serial.println(WiFi.localIP());
-      vTaskDelay(10000);
-    } else {
-      Serial.println("Connected to Wifi FAILED!!!!!");
-      Serial.print("WiFi.status() ");
-      Serial.println(WiFi.status());
-      Serial.print("IP Address: ");
-      Serial.println(WiFi.localIP());
-      Serial.println("Reconnecting to Wifi...");
-      SetupWifi();
-      vTaskDelay(30000);  // wait longer if trying to reconnect
+      continue;
     }
+
+    bool linkUp = (WiFi.status() == WL_CONNECTED);
+
+    switch (wifiState) {
+      case STA_CONNECTED:
+        if (!linkUp) {
+          Serial.printf("[WiFi] Connection lost (%s), retrying\n",
+                        get_wifi_status(WiFi.status()).c_str());
+          offlineSince = now;
+          lastStaKick = now;
+          SetWifiState(STA_CONNECTING);
+        }
+        break;
+
+      case STA_CONNECTING:
+        if (linkUp) {
+          Serial.print("[WiFi] Connected, IP: ");
+          Serial.println(WiFi.localIP());
+          offlineSince = 0;
+          SetWifiState(STA_CONNECTED);
+        } else if (now - wifiStateSince > STA_ATTEMPT_MS) {
+          Serial.println("[WiFi] Home network unavailable, starting setup AP");
+          StartSetupAP();
+        } else if (now - lastStaKick > STA_KICK_MS) {
+          // Arduino auto-reconnect ignores some disconnect reasons; kick it
+          Serial.println("[WiFi] Re-issuing connect");
+          WiFi.disconnect();
+          WiFi.begin(ssid.c_str(), password.c_str());
+          lastStaKick = now;
+        }
+        break;
+
+      case AP_SETUP:
+        if (HaveStoredCreds() && now - wifiStateSince > AP_HOLD_MS) {
+          if (WiFi.softAPgetStationNum() > 0) {
+            // Someone is on the setup page - don't yank the AP from under them
+            wifiStateSince = now - AP_HOLD_MS + 30000;  // re-check in 30s
+          } else {
+            Serial.println("[WiFi] Retrying home network");
+            StartStation();
+          }
+        }
+        break;
+    }
+
+    // Last resort: a full reboot (what the manual workaround did). Only when
+    // the heater is idle and nobody is using the setup AP.
+    if (HaveStoredCreds() && offlineSince != 0 &&
+        now - offlineSince > REBOOT_AFTER_MS && wifiUser &&
+        !wifiUser->GAS_ON && !wifiUser->FAN_ON &&
+        WiFi.softAPgetStationNum() == 0) {
+      Serial.println("[WiFi] Offline too long, rebooting");
+      vTaskDelay(pdMS_TO_TICKS(500));
+      ESP.restart();
+    }
+
+    if (now - lastStatusLog > 60000) {
+      lastStatusLog = now;
+      Serial.printf("[WiFi] state=%s status=%s ip=%s\n",
+                    WifiStateName(wifiState),
+                    get_wifi_status(WiFi.status()).c_str(),
+                    wifiUser ? wifiUser->IPAddress : "?");
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(1000));
   }
 }

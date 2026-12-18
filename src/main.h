@@ -10,14 +10,7 @@
 
 #define reset_time 5000
 
-// Safety temperatures
-// Inline duct fan (VIVOSUN 6" 240CFM) max ambient temp is 140°F
-// Set exhaust safety limit to 140°F to protect the fan
-#define EXHAUST_TEMP_MAX_SAFETY 150
-// Must cool below this before resuming gas after exhaust over-temp
-#define EXHAUST_TEMP_RESUME 128
-// Room sensors should never exceed DS18B20 max (150°F) but add buffer
-#define room_temp_max_safety 145
+// Safety limits are in lib/core/src/heater_control.h
 
 // relay pins - GPO
 #define GAS_RELAY 18
@@ -37,8 +30,16 @@ struct Temps {
   float ON_BOARD_TEMP;    // DS18B20 #1 - on board sensor
   float IN_ROOM_TEMP;     // DS18B20 #2 - in room sensor
   float LOWER_VENT_TEMP;  // Thermocouple - lower vent exhaust temp
-  bool SENSORS_VALID = true;
+  bool SENSORS_VALID = false;          // false until the first complete set
+  bool HAVE_READINGS = false;          // a complete set has arrived since boot
+  unsigned long LAST_GOOD_TIME = 0;    // when all three last read correctly
   unsigned long LAST_CHANGE_TIME = 0;
+  bool STUCK = false;                  // no reading has changed for a long time
+
+  // False after several bad readings in a row
+  bool ON_BOARD_TEMP_OK = false;
+  bool IN_ROOM_TEMP_OK = false;
+  bool LOWER_VENT_TEMP_OK = false;
 
   // Individual sensor status - true if connected and working
   bool ON_BOARD_TEMP_CONNECTED = false;
