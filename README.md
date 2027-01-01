@@ -47,6 +47,8 @@ If no WiFi credentials are stored, the ESP32 boots in AP mode:
 
 Open the web page to enter your WiFi. The heater then joins it without restarting.
 
+Open work and the steps for the next install are in [TODO.md](TODO.md).
+
 ## OTA Updates
 Copy `include/secrets.example.h` to `include/secrets.h` and choose a password. Git ignores that file, and the build needs it.
 

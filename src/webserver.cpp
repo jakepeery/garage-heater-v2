@@ -1,4 +1,5 @@
 #include <Preferences.h>
+#include <esp_heap_caps.h>
 #include <esp_task_wdt.h>
 
 #include "ArduinoJson.h"
@@ -267,12 +268,19 @@ String processor(const String& var) {
 // }
 
 // Running out of memory restarts the board, so refuse requests before that can happen.
-static const uint32_t MIN_FREE_HEAP = 50000;   // normally about 190000 bytes
+// ESP.getFreeHeap() won't do: it also counts about 43 KB of instruction memory that replies can't use.
+static const uint32_t MIN_FREE_HEAP = 40000;   // normally about 150000 bytes
 static const uint32_t MIN_FREE_BLOCK = 16000;
+
+static bool MemoryLow() {
+  const uint32_t usable = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  return heap_caps_get_free_size(usable) < MIN_FREE_HEAP ||
+         heap_caps_get_largest_free_block(usable) < MIN_FREE_BLOCK;
+}
 
 void SetupRoutes(UserSettableData* User) {
   server.addMiddleware([](AsyncWebServerRequest* request, ArMiddlewareNext next) {
-    if (ESP.getFreeHeap() < MIN_FREE_HEAP || ESP.getMaxAllocHeap() < MIN_FREE_BLOCK) {
+    if (MemoryLow()) {
       request->send(503);
       return;
     }
