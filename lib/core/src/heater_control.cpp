@@ -39,6 +39,13 @@ void HeaterControl::cutGas(uint32_t now) {
   fans(true);
 }
 
+void HeaterControl::resumeCooling(uint32_t now) {
+  gasEnd_ = coolStart_ = now;
+  mustRest_ = cooling_ = true;
+  coolMs_ = COOLDOWN_MS;
+  fans(true);
+}
+
 void HeaterControl::step(uint32_t now, const HeaterInputs& in) {
   // Times are compared by subtraction, which stays correct when millis() wraps.
   const uint32_t onMs = clampMs(in.gasOnMs, GAS_ON_MIN_MS, GAS_ON_MAX_MS);

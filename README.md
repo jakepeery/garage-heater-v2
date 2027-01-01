@@ -35,6 +35,7 @@ The rules are in `lib/core/src/heater_control.*` and run on every pass of the ma
 - **Exhaust not warming**: gas off if the exhaust hasn't warmed 10°F after 2 minutes of gas, which can mean the exhaust fan has failed. Restart to clear it
 - **Stopping**: the gas closes at once. Both fans run 30 seconds longer, also in Full Off
 - **Stuck readings**: restarts if no reading changes for 1 hour
+- **Restart while hot**: the gas closes, the fans come back on at once for at least 30 seconds, and the gas rest time applies. A power loss clears this, so the fans stay off after one
 
 Each fault has its own status message, starting with `SAFETY STOP`. Reaching the exhaust limit is normal cycling, so its message doesn't.
 

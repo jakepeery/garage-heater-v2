@@ -3,6 +3,8 @@
 #include <string.h>
 #include <unity.h>
 
+#include <initializer_list>
+
 #include "heater_control.h"
 
 void setUp() {}
@@ -219,6 +221,47 @@ void test_cut_gas_before_an_update() {
   TEST_ASSERT_TRUE(g.heat.gas());
 }
 
+void test_restart_while_heating_clears_the_heat() {
+  Garage before(40);
+  TEST_ASSERT_FALSE(before.heat.heatToClear());
+  before.run(MIN);
+  TEST_ASSERT_TRUE(before.heat.heatToClear());
+
+  Garage g(40);
+  g.in.haveReadings = false;  // none yet after a restart
+  g.heat.resumeCooling(g.now);
+  g.off(true);
+  g.run(5 * SEC);
+  g.off(true);
+  TEST_ASSERT_TRUE(g.heat.heatToClear());  // a second restart must not lose it
+  g.in.haveReadings = true;
+  g.run(84 * SEC);
+  g.off(true);  // wants heat, so the fans stay on through the gas rest
+  g.run(2 * SEC);
+  TEST_ASSERT_TRUE(g.heat.gas());
+}
+
+void test_restart_cooldown_ends_when_no_heat_is_wanted() {
+  for (Mode mode : {Mode::Off, Mode::Unoccupied}) {
+    Garage g(60);
+    g.in.mode = mode;
+    g.heat.resumeCooling(g.now);
+    g.run(29 * SEC);
+    g.off(true);
+    g.run(2 * SEC);
+    g.off(false);
+    TEST_ASSERT_FALSE(g.heat.heatToClear());
+  }
+}
+
+void test_fans_turned_on_by_hand_are_not_heat_to_clear() {
+  Garage g(40);
+  g.in.mode = Mode::ForceFan;
+  g.run(MIN);
+  g.off(true);
+  TEST_ASSERT_FALSE(g.heat.heatToClear());
+}
+
 void test_bad_settings() {
   Garage g(40);
   g.in.gasOnMs = 0xFFFFFFFF;
@@ -271,6 +314,9 @@ int main() {
   RUN_TEST(test_no_heat_before_the_first_readings);
   RUN_TEST(test_other_modes);
   RUN_TEST(test_cut_gas_before_an_update);
+  RUN_TEST(test_restart_while_heating_clears_the_heat);
+  RUN_TEST(test_restart_cooldown_ends_when_no_heat_is_wanted);
+  RUN_TEST(test_fans_turned_on_by_hand_are_not_heat_to_clear);
   RUN_TEST(test_bad_settings);
   RUN_TEST(test_clock_wrap);
   RUN_TEST(test_rules_hold_under_random_changes);

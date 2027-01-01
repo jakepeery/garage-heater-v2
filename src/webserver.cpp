@@ -266,7 +266,19 @@ String processor(const String& var) {
 //   request->send(response);
 // }
 
+// Running out of memory restarts the board, so refuse requests before that can happen.
+static const uint32_t MIN_FREE_HEAP = 50000;   // normally about 190000 bytes
+static const uint32_t MIN_FREE_BLOCK = 16000;
+
 void SetupRoutes(UserSettableData* User) {
+  server.addMiddleware([](AsyncWebServerRequest* request, ArMiddlewareNext next) {
+    if (ESP.getFreeHeap() < MIN_FREE_HEAP || ESP.getMaxAllocHeap() < MIN_FREE_BLOCK) {
+      request->send(503);
+      return;
+    }
+    next();
+  });
+
   // Route for root / web page
   server.on("/", HTTP_GET, [](AsyncWebServerRequest* request) {
     request->send(LittleFS, "/index.html", String(), false, processor);
@@ -348,6 +360,7 @@ void SetupRoutes(UserSettableData* User) {
                 response->setCode(400);
                 response->setLength();
                 request->send(response);
+                return;
               }
 
               if (selected_mode == 1) {
@@ -391,6 +404,7 @@ void SetupRoutes(UserSettableData* User) {
           response->setCode(400);
           response->setLength();
           request->send(response);
+          return;
         }
 
         if (direction == "up" && User->HIGH_TEMP_SET <= 98) {
@@ -434,6 +448,7 @@ void SetupRoutes(UserSettableData* User) {
           response->setCode(400);
           response->setLength();
           request->send(response);
+          return;
         }
 
         if (direction == "up" && User->LOW_TEMP_SET <= 80) {
@@ -474,6 +489,7 @@ void SetupRoutes(UserSettableData* User) {
           response->setCode(400);
           response->setLength();
           request->send(response);
+          return;
         }
 
         if (level_float >= 32 && level_float <= 80) {
@@ -511,6 +527,7 @@ void SetupRoutes(UserSettableData* User) {
           response->setCode(400);
           response->setLength();
           request->send(response);
+          return;
         }
 
         if (level_float >= 32 && level_float <= 80) {
@@ -759,8 +776,7 @@ void SetupRoutes(UserSettableData* User) {
     request->send(response);
 
     Serial.println("\n\nManual reboot requested!\n\n");
-    vTaskDelay(1000);
-    ESP.restart();
+    RequestRestart();
   });
 
   // Format LittleFS endpoint - clears filesystem
@@ -802,10 +818,7 @@ void SetupRoutes(UserSettableData* User) {
             200, "text/plain", shouldReboot ? "OK" : "FAIL");
         response->addHeader("Connection", "close");
         request->send(response);
-        if (shouldReboot) {
-          delay(1000);
-          ESP.restart();
-        }
+        if (shouldReboot) RequestRestart();
       },
       [](AsyncWebServerRequest* request, String filename, size_t index,
          uint8_t* data, size_t len, bool final) {

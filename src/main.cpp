@@ -11,6 +11,7 @@
 #include <Update.h>
 #include <esp_task_wdt.h>
 
+#include "encoder.h"
 #include "getTemps.h"
 #include "heater_control.h"
 #include "secrets.h"  // copy include/secrets.example.h to make it
@@ -94,6 +95,13 @@ Preferences storedCycleTimes;
 // Decides when the gas and fans run (lib/core/src/heater_control.cpp)
 static HeaterControl heater;
 
+// Set while there is heat to clear. Kept through a restart, but not a power loss.
+constexpr uint32_t HEAT_TO_CLEAR = 0x48454154;
+RTC_NOINIT_ATTR static uint32_t heatBeforeRestart;
+
+static volatile bool restartRequested = false;
+void RequestRestart() { restartRequested = true; }
+
 static void WriteRelays() {
   USER.GAS_ON = heater.gas();
   USER.FAN_ON = heater.blower();
@@ -131,6 +139,7 @@ static void RunHeater() {
   const Fault hadFault = heater.fault();
   heater.step(now, in);
   WriteRelays();
+  heatBeforeRestart = heater.heatToClear() ? HEAT_TO_CLEAR : 0;
 
   if (strcmp(USER.SYSTEM_STATUS, heater.status()) != 0) {
     strlcpy(USER.SYSTEM_STATUS, heater.status(), sizeof(USER.SYSTEM_STATUS));
@@ -368,12 +377,23 @@ void drawScreen(float tmp1, float tmp2, float tmp3, float highTemp,
   display.display();
 }
 
-// add interrupts that stop the temperature task when any of the inputs are
-// messed with. Then resumes after 1 second of not being re-triggered
-// DISABLED - This was causing crashes and is no longer needed
-void InterruptForButtonPress() {
-  // Interrupt handler removed - using polling instead for stability
-  // The task suspension/resume logic was causing memory corruption and reboots
+// The encoder is read by interrupt, so clicks aren't missed while the main loop is busy, such as
+// when it redraws the screen. The interrupt must only count: an earlier one that also printed
+// and paused tasks crashed the board.
+static EncoderCounter encoder;
+static portMUX_TYPE encoderLock = portMUX_INITIALIZER_UNLOCKED;
+
+static void IRAM_ATTR EncoderChanged() {
+  portENTER_CRITICAL_ISR(&encoderLock);
+  encoder.contacts(digitalRead(UP), digitalRead(DOWN));
+  portEXIT_CRITICAL_ISR(&encoderLock);
+}
+
+static int TakeEncoderClicks() {
+  portENTER_CRITICAL(&encoderLock);
+  const int clicks = encoder.take();
+  portEXIT_CRITICAL(&encoderLock);
+  return clicks;
 }
 
 void printHardwareInfo() {
@@ -404,13 +424,17 @@ void SaveCurrentTempsCallback(TimerHandle_t xTimer) {
 
 //---------------------------------------------------------Setup-------------------------------
 DebouncedButton PressBtn;
-DebouncedButton UpEncoder;
-DebouncedButton DownEncoder;
 void setup() {
   // Relays off before anything else: joining WiFi below can take a while
   for (int pin : {GAS_RELAY, FAN_RELAY, EXHAUST_RELAY}) {
     digitalWrite(pin, LOW);
     pinMode(pin, OUTPUT);
+  }
+  // The restart also stopped the fans, so finish clearing the heat. They run through the rest
+  // of setup(), and then loop() stops them.
+  if (heatBeforeRestart == HEAT_TO_CLEAR) {
+    heater.resumeCooling(millis());
+    WriteRelays();
   }
 
   Serial.begin(115200);
@@ -555,20 +579,12 @@ void setup() {
   pinMode(PRESS, INPUT_PULLDOWN);
   PressBtn.PIN = PRESS;
   PressBtn.Delay = 50;
-  // Remove interrupt attachment - polling is more stable for encoders
-  // attachInterrupt(PRESS, InterruptForButtonPress, RISING);
 
   pinMode(UP, INPUT_PULLDOWN);
-  UpEncoder.PIN = UP;
-  UpEncoder.Delay = 5;
-  // Remove interrupt attachment - polling is more stable for encoders
-  // attachInterrupt(UP, InterruptForButtonPress, RISING);
-
   pinMode(DOWN, INPUT_PULLDOWN);
-  DownEncoder.PIN = DOWN;
-  DownEncoder.Delay = 5;
-  // Remove interrupt attachment - polling is more stable for encoders
-  // attachInterrupt(DOWN, InterruptForButtonPress, RISING);
+  encoder.begin(digitalRead(UP), digitalRead(DOWN));
+  attachInterrupt(UP, EncoderChanged, CHANGE);
+  attachInterrupt(DOWN, EncoderChanged, CHANGE);
 
   delay(500);
 
@@ -610,7 +626,6 @@ void setup() {
 }
 
 bool BTN_PRESSED_STATE = false;
-bool UP_ENCODER_STATE = false;
 
 void loop() {
   // Reset watchdog timer in main loop
@@ -641,52 +656,31 @@ void loop() {
     SELECTED_TEMP = 0;
   }
 
-  // Encoder Direction
-  bool triggered_up = digitalRead(UP);      // UpEncoder.buttonDebounce(); //
-  bool triggered_down = digitalRead(DOWN);  // DownEncoder.buttonDebounce(); //
-
-  // if (triggered_up) {
-  //   Serial.println("triggered_up Pressed");
-  // }
-
-  // if (triggered_down) {
-  //   Serial.println("triggered_down Pressed");
-  // }
-
-  if ((triggered_up != UP_ENCODER_STATE) && triggered_up) {
-    if (triggered_down != triggered_up) {
-      SELECTED_TEMP_RESET = millis() + reset_time;
-      Serial.println("up");
-      if (SELECTED_TEMP == 1) {
-        USER.HIGH_TEMP_SET = USER.HIGH_TEMP_SET + 1;
-        Serial.println("USER.HIGH_TEMP_SET = " + String(USER.HIGH_TEMP_SET));
-      } else if (SELECTED_TEMP == 2) {
-        USER.LOW_TEMP_SET = USER.LOW_TEMP_SET + 1;
-        Serial.println("USER.LOW_TEMP_SET = " + String(USER.LOW_TEMP_SET));
-      } else if (SELECTED_TEMP == 0) {
-        USER.SELECTED_MODE = USER.SELECTED_MODE + 1;
-        Serial.println("SELECTED_MODE = " + String(USER.SELECTED_MODE));
-      }
-    } else {
-      SELECTED_TEMP_RESET = millis() + reset_time;
-      Serial.println("down");
-      if (SELECTED_TEMP == 1) {
-        USER.HIGH_TEMP_SET = USER.HIGH_TEMP_SET - 1;
-        Serial.println("USER.HIGH_TEMP_SET = " + String(USER.HIGH_TEMP_SET));
-      } else if (SELECTED_TEMP == 2) {
-        USER.LOW_TEMP_SET = USER.LOW_TEMP_SET - 1;
-        Serial.println("USER.LOW_TEMP_SET = " + String(USER.LOW_TEMP_SET));
-      } else if (SELECTED_TEMP == 0) {
-        USER.SELECTED_MODE = USER.SELECTED_MODE - 1;
-        Serial.println("SELECTED_MODE = " + String(USER.SELECTED_MODE));
-      }
+  // Encoder turned: + is up
+  const int clicks = TakeEncoderClicks();
+  if (clicks != 0) {
+    SELECTED_TEMP_RESET = millis() + reset_time;
+    if (SELECTED_TEMP == 1) {
+      USER.HIGH_TEMP_SET = USER.HIGH_TEMP_SET + clicks;
+    } else if (SELECTED_TEMP == 2) {
+      USER.LOW_TEMP_SET = USER.LOW_TEMP_SET + clicks;
+    } else if (SELECTED_TEMP == 0) {
+      USER.SELECTED_MODE = USER.SELECTED_MODE + clicks;
     }
+    Serial.printf("Encoder %+d: high=%.0f low=%.0f mode=%d\n", clicks,
+                  USER.HIGH_TEMP_SET, USER.LOW_TEMP_SET, USER.SELECTED_MODE);
   }
-  UP_ENCODER_STATE = triggered_up;
 
   LimitVariableRange();
 
   RunHeater();
+
+  if (restartRequested) {
+    heater.cutGas(millis());
+    WriteRelays();
+    delay(1000);  // time for the web reply to go out
+    ESP.restart();
+  }
 
   // Update screen if values change
   if (LOW_TEMP_EXISTING != USER.LOW_TEMP_SET ||

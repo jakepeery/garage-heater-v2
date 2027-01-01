@@ -80,6 +80,11 @@ class HeaterControl {
   void step(uint32_t now, const HeaterInputs& in);
   // Closes the gas right away, for example before a firmware update blocks the loop.
   void cutGas(uint32_t now);
+  // After a restart that interrupted heating or cooling: runs the fans for the normal cooldown,
+  // and rests the gas as after any other stop.
+  void resumeCooling(uint32_t now);
+  // Hot exhaust may still be near its fan. Not true when the fans only run because of the mode.
+  bool heatToClear() const { return gas_ || wasActive_ || cooling_; }
 
   bool gas() const { return gas_; }
   bool blower() const { return blower_; }

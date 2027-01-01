@@ -50,6 +50,10 @@ struct Temps {
   bool FAN_FAILURE_DETECTED = false;
 };
 
+// Closes the gas, then restarts from the main loop. A web handler must not restart the board
+// itself: its reply is only sent after the handler returns.
+void RequestRestart();
+
 struct UserSettableData {
   Temps SENSOR_TEMPS;
   char IPAddress[64];
